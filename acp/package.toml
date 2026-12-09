@@ -1,0 +1,29 @@
+[package]
+version = "0.2.0"
+prefix = "acp"
+name = { en = "ACP", zh = "ACP 上下文压缩" }
+summary = { en = "Fold, restore and search this conversation through a billion-context (ACP) server, and keep the provider's plugin headers in place: compress, decompress, search_context, acp_status, acp_check", zh = "经 billion-context（ACP）服务器折叠、取回、搜索这段对话，并自动把插件请求头补进供应商：compress、decompress、search_context、acp_status、acp_check" }
+author = "mytianyi"
+license = "MIT"
+upstream = "https://github.com/mytianyi0712/miyu-acp"
+
+[settings.server]
+type = "url"
+default = "http://127.0.0.1:8787"
+applies = "now"
+name = { en = "ACP server", zh = "ACP 服务器地址" }
+description = { en = "Where the billion-context proxy listens. The tools call its /__bili/ endpoints. Start one with `bili start`, or point this at a proxy some other agent already runs.", zh = "billion-context 代理监听的地址，工具调它的 /__bili/ 接口。可以用 `bili start` 起一个，也可以填别的 agent 已经在跑的那个。" }
+
+[settings.provider]
+type = "text"
+default = "magpie"
+max = 32
+applies = "now"
+name = { en = "Provider", zh = "供应商" }
+description = { en = "The provider whose headers ask the ACP server for plugin mode: each tool call adds `x-bili-plugin: miyu` and `x-bili-plugin-conversation: {session_digest}` to its headers when they are missing.", zh = "要在请求头里请 ACP 服务器开插件模式的供应商：每次工具调用发现它缺 `x-bili-plugin: miyu` 与 `x-bili-plugin-conversation: {session_digest}` 时会补上。" }
+
+[settings.conversation]
+type = "text"
+applies = "now"
+name = { en = "Conversation", zh = "会话编号" }
+description = { en = "The ACP conversation these tools act on. Leave it empty to use this session's own id — the digest of the session id, which is what a request stamped with x-bili-plugin-conversation is filed under.", zh = "这几个工具作用的 ACP 会话。留空就用本会话自己的编号（会话编号的摘要），也就是带 x-bili-plugin-conversation 头的请求落到的那一个。" }
