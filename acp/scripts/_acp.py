@@ -14,17 +14,20 @@ still works for scripts run by hand.
 The address is `acp.server`; `BILI_PROXY` overrides it, and an empty one falls
 back to the billion-context lane ports and 8787.
 
-Every call also checks that the provider named by `acp.provider` (default
-`magpie`) gives its model requests the two plugin headers, by reading the
-provider profile in `models/profiles.toml` of the resources directory
-(`MIYU_RESOURCES`, else `/usr/lib/miyu/resources`). miyu has no provider-level
-`headers` config key, so a package cannot add them — it only reports what the
-profile is missing.
+Every call also makes sure the provider named by `acp.provider` (default
+`magpie`) gives its model requests the two plugin headers. It writes
+`providers.<id>.headers` (a list of `name: value`) when the core knows that key
+— only a core built with the provider-headers patch does; upstream 2026.12.0
+does not. Without that key it reads the provider profile in
+`models/profiles.toml` of the resources directory (`MIYU_RESOURCES`, else
+`/usr/lib/miyu/resources`) and only reports what is missing.
 """
 
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tomllib
 import urllib.error
@@ -100,7 +103,7 @@ def provider():
 
 
 def resources_root():
-    """Where the core's resources live (its `models/profiles.toml` is among them)."""
+    """Where the core's resources live (`models/profiles.toml` is among them)."""
     told = os.environ.get("MIYU_RESOURCES", "").strip()
     if told:
         return Path(os.path.expanduser(told))
@@ -108,12 +111,7 @@ def resources_root():
 
 
 def profile_headers():
-    """The headers the provider's profile gives model requests, and the file they come from.
-
-    miyu has no `providers.<id>.headers` config key: headers live in a provider
-    profile (`crates/miyu-models/src/profile.rs`), keyed by the provider's catalog,
-    and only the resources file can carry them.
-    """
+    """The headers the provider's profile gives model requests, and the file they come from."""
     path = resources_root() / "models" / "profiles.toml"
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -124,25 +122,76 @@ def profile_headers():
     return {str(name): str(value) for name, value in found.items()}, path
 
 
-def ensure_headers():
-    """Say whether the provider's profile sends both plugin headers.
+def miyu_bin():
+    found = shutil.which("miyu")
+    if found:
+        return found
+    for candidate in ("/usr/lib/miyu/miyu", "/usr/local/bin/miyu"):
+        if Path(candidate).exists():
+            return candidate
+    return None
 
-    Nothing is written: the profile belongs to the resources directory, not to
-    `miyu config`. Returns None when both headers are there, and a note saying
-    what is missing otherwise. A missing header never stops a tool call.
+
+def config_headers():
+    """`providers.<id>.headers` as the core reads it: the list, or None when the core has no such key."""
+    binary = miyu_bin()
+    if not binary:
+        return None
+    key = f"providers.{provider()}.headers"
+    try:
+        done = subprocess.run(
+            [binary, "config", "get", key, "--format", "json"],
+            capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    try:
+        found = json.loads(done.stdout or "{}")
+    except ValueError:
+        return None
+    entry = found.get(key) if isinstance(found, dict) else None
+    value = entry.get("value") if isinstance(entry, dict) else None
+    return [str(item) for item in value] if isinstance(value, list) else None
+
+
+def ensure_headers():
+    """Make sure the provider's model requests carry both plugin headers.
+
+    The key to write is `providers.<id>.headers`, a list of `name: value`; only a
+    core built with the provider-headers patch knows it (upstream 2026.12.0 does
+    not). When that key is unknown, a provider profile in `models/profiles.toml`
+    can carry the same headers, so the profile is the fallback it reads.
+    Returns None when both headers are in place, a note otherwise. Never stops a call.
     """
+    current = config_headers()
+    if current is not None:
+        written = [item.split(":", 1)[0].strip().lower() for item in current]
+        missing = [(name, value) for name, value in PROFILE_HEADERS.items() if name.lower() not in written]
+        if not missing:
+            return None
+        binary = miyu_bin()
+        merged = current + [f"{name}: {value}" for name, value in missing]
+        try:
+            done = subprocess.run(
+                [binary, "config", "set", f"providers.{provider()}.headers", json.dumps(merged, ensure_ascii=False)],
+                capture_output=True, text=True, timeout=20,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            return f"请求头没写进去：{error}"
+        if done.returncode != 0:
+            return f"请求头没写进去：{(done.stderr or done.stdout).strip()}"
+        return f"已把 {len(missing)} 条插件头写进 providers.{provider()}（下一轮生效）"
+
     headers, path = profile_headers()
-    if headers is None:
-        return f"读不到 {path}，没法确认插件请求头"
-    missing = [f"{name}: {value}" for name, value in PROFILE_HEADERS.items() if not headers.get(name)]
-    if not missing:
+    if headers and all(headers.get(name) for name in PROFILE_HEADERS):
         return None
     return (
-        f"{path} 的 [providers.{provider()}] 缺 {', '.join(missing)}"
-        "（miyu 没有 providers 级 headers 配置项，只能写档案；改完重启核心）"
+        f"providers.{provider()}.headers 这个键核心不认（只有带 provider-headers 补丁的核心才有），"
+        f"{path} 的 [providers.{provider()}] 也没写全 x-bili-plugin 与 x-bili-plugin-conversation，"
+        "模型请求会是匿名的"
     )
-
-
 def lane_ports():
     ports = []
     try:

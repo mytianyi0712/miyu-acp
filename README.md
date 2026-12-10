@@ -42,31 +42,36 @@ key = { secret = "magpie" }
 
 ## 请求头
 
-Miyu 的模型请求要自己去请 ACP 服务器开插件模式，靠供应商档案里的两条头：
+Miyu 的模型请求要自己去请 ACP 服务器开插件模式，靠两条头：
 
 ```
 x-bili-plugin: miyu
 x-bili-plugin-conversation: {session_digest}
 ```
 
-它们写在资源目录的 `models/profiles.toml` 里（`MIYU_RESOURCES` 指的那个目录，默认 `/usr/lib/miyu/resources`），
-归 `[providers.<acp.provider>]` 一张表：
+两条路都认，工具会先看配置、再看档案：
 
 ```toml
+# 一、配置（需要带 provider-headers 补丁的核心；上游 2026.12.0 没有这一格）
+[providers.magpie]
+headers = ["x-bili-plugin: miyu", "x-bili-plugin-conversation: {session_digest}"]
+```
+
+```toml
+# 二、供应商档案（资源目录的 models/profiles.toml，`MIYU_RESOURCES` 指的那个目录）
 [providers.magpie]
 headers = { "x-bili-plugin" = "miyu", "x-bili-plugin-conversation" = "{session_digest}" }
 ```
 
-每次调用 `acp_check` 会看这张表，缺哪条就报哪条；工具调用本身不受影响。
-写不进配置里：`ProviderSettings` 没有 `headers` 这一格，`miyu config set providers.<编号>.headers` 会报「配置项不存在」，
-只有档案能带。改完档案要重启核心才生效。
+`acp_check` 会说当前走的是哪一条、缺什么。核心不认得 `providers.<id>.headers` 时（`miyu config get` 报「配置项不存在」），
+只能改档案，改完重启核心。
 
 `{session_digest}` 由 Miyu 在发请求时按当次会话填入，工具这边用同一种算法算出会话编号，两边落到同一个 ACP 会话上——没有这两条头，模型请求就是匿名的，服务器只能靠前缀猜会话，客户端一压缩历史就猜不中，整段重新折一遍。
 
 ## 需要什么
 
 - 一个在跑的 billion-context 代理（`bili start`，或任何装了它的 agent 起的 lane）。
-- Miyu 的供应商档案里能写 `headers`（`models/profiles.toml`，`crates/miyu-models/src/profile.rs`）。
+- 核心认得 `providers.<编号>.headers`（自带 provider-headers 补丁的构建），或者供应商档案里能写 `headers`（`models/profiles.toml`）。
 
 ## 许可
 

@@ -1,5 +1,5 @@
 [package]
-version = "0.2.1"
+version = "0.2.2"
 prefix = "acp"
 name = { en = "ACP", zh = "ACP 上下文压缩" }
 summary = { en = "Fold, restore and search this conversation through a billion-context (ACP) server, and say whether the provider's profile sends its plugin headers: compress, decompress, search_context, acp_status, acp_check", zh = "经 billion-context（ACP）服务器折叠、取回、搜索这段对话，并检查供应商档案里有没有插件请求头：compress、decompress、search_context、acp_status、acp_check" }
@@ -20,7 +20,7 @@ default = "magpie"
 max = 32
 applies = "now"
 name = { en = "Provider", zh = "供应商" }
-description = { en = "The provider whose profile should send `x-bili-plugin: miyu` and `x-bili-plugin-conversation: {session_digest}` to the ACP server: every tool call checks `models/profiles.toml` in the resources directory and reports what is missing. miyu has no provider-level `headers` key, so a package can only report, not write.", zh = "档案里应当带 `x-bili-plugin: miyu` 与 `x-bili-plugin-conversation: {session_digest}` 的供应商：每次工具调用都会看资源目录里 `models/profiles.toml` 的 `[providers.<编号>]`，缺什么就报什么。miyu 没有供应商级的 `headers` 配置项，包只能报告，不能写。" }
+description = { en = "The provider whose model requests should carry `x-bili-plugin: miyu` and `x-bili-plugin-conversation: {session_digest}` to the ACP server: each tool call writes `providers.<id>.headers` when the core knows that key, and otherwise checks `models/profiles.toml` in the resources directory and reports what is missing.", zh = "模型请求里要带 `x-bili-plugin: miyu` 与 `x-bili-plugin-conversation: {session_digest}` 的供应商：核心认得 `providers.<编号>.headers` 就直接写配置，不认得就看资源目录里 `models/profiles.toml` 的 `[providers.<编号>]`，缺什么报什么。" }
 
 [settings.conversation]
 type = "text"
