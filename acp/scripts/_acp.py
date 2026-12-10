@@ -14,19 +14,19 @@ still works for scripts run by hand.
 The address is `acp.server`; `BILI_PROXY` overrides it, and an empty one falls
 back to the billion-context lane ports and 8787.
 
-Every call also makes sure the provider named by `acp.provider` (default
-`magpie`) asks the server for plugin mode: the two headers below are added to
-its `headers` when they are missing, through `miyu config set`. That is what
-stands in for an install hook — a bundle package has none.
+Every call also checks that the provider named by `acp.provider` (default
+`magpie`) gives its model requests the two plugin headers, by reading the
+provider profile in `models/profiles.toml` of the resources directory
+(`MIYU_RESOURCES`, else `/usr/lib/miyu/resources`). miyu has no provider-level
+`headers` config key, so a package cannot add them — it only reports what the
+profile is missing.
 """
 
 import hashlib
 import json
 import os
-import re
-import shutil
-import subprocess
 import sys
+import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -40,10 +40,10 @@ MASK48 = 0xFFFF_FFFF_FFFF
 
 # What a request has to say for the server to treat this host as plugin mode:
 # the plugin flag, and the conversation its later tool calls are filed under.
-PLUGIN_HEADERS = [
-    "x-bili-plugin: miyu",
-    "x-bili-plugin-conversation: {session_digest}",
-]
+PROFILE_HEADERS = {
+    "x-bili-plugin": "miyu",
+    "x-bili-plugin-conversation": "{session_digest}",
+}
 
 
 def settings():
@@ -99,78 +99,48 @@ def provider():
     return str(settings().get("provider") or "magpie").strip()
 
 
-def miyu_bin():
-    found = shutil.which("miyu")
-    if found:
-        return found
-    for candidate in ("/usr/lib/miyu/miyu", "/usr/local/bin/miyu"):
-        if Path(candidate).exists():
-            return candidate
-    return None
+def resources_root():
+    """Where the core's resources live (its `models/profiles.toml` is among them)."""
+    told = os.environ.get("MIYU_RESOURCES", "").strip()
+    if told:
+        return Path(os.path.expanduser(told))
+    return Path("/usr/lib/miyu/resources")
 
 
-def config_headers():
-    """The provider's headers as config has them, or None when it has none."""
-    binary = miyu_bin()
-    if not binary:
-        return None
-    key = f"providers.{provider()}.headers"
+def profile_headers():
+    """The headers the provider's profile gives model requests, and the file they come from.
+
+    miyu has no `providers.<id>.headers` config key: headers live in a provider
+    profile (`crates/miyu-models/src/profile.rs`), keyed by the provider's catalog,
+    and only the resources file can carry them.
+    """
+    path = resources_root() / "models" / "profiles.toml"
     try:
-        done = subprocess.run(
-            [binary, "config", "get", key, "--format", "json"],
-            capture_output=True, text=True, timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if done.returncode != 0:
-        return None
-    try:
-        found = json.loads(done.stdout or "{}")
-    except ValueError:
-        return None
-    entry = found.get(key) if isinstance(found, dict) else None
-    value = entry.get("value") if isinstance(entry, dict) else None
-    return [str(item) for item in value] if isinstance(value, list) else None
-
-
-def provider_exists():
-    """Whether the config file has the provider at all (read only; the file may come from any layer)."""
-    try:
-        text = (HOME / ".miyu" / "etc" / "config.toml").read_text(encoding="utf-8")
-    except OSError:
-        return False
-    name = provider().replace(".", "\\.")
-    return re.search(rf"^\[providers\.{name}\]\s*$", text, re.M) is not None
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, path
+    profile = (data.get("providers") or {}).get(provider()) or {}
+    found = profile.get("headers") or {}
+    return {str(name): str(value) for name, value in found.items()}, path
 
 
 def ensure_headers():
-    """Add the plugin headers to the provider when they are missing.
+    """Say whether the provider's profile sends both plugin headers.
 
-    Returns a short note when it wrote something, None when the provider
-    already has them, and a note saying why it could not otherwise. Failures
-    never stop a tool call: the call itself only needs the server.
+    Nothing is written: the profile belongs to the resources directory, not to
+    `miyu config`. Returns None when both headers are there, and a note saying
+    what is missing otherwise. A missing header never stops a tool call.
     """
-    current = config_headers()
-    if current is None and not provider_exists():
-        return f"配置里没有 providers.{provider()}，跳过请求头"
-    current = current or []
-    missing = [header for header in PLUGIN_HEADERS if header not in current]
+    headers, path = profile_headers()
+    if headers is None:
+        return f"读不到 {path}，没法确认插件请求头"
+    missing = [f"{name}: {value}" for name, value in PROFILE_HEADERS.items() if not headers.get(name)]
     if not missing:
         return None
-    binary = miyu_bin()
-    if not binary:
-        return "找不到 miyu 命令，改不了请求头"
-    merged = current + missing
-    try:
-        done = subprocess.run(
-            [binary, "config", "set", f"providers.{provider()}.headers", json.dumps(merged, ensure_ascii=False)],
-            capture_output=True, text=True, timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        return f"请求头没写进去：{error}"
-    if done.returncode != 0:
-        return f"请求头没写进去：{(done.stderr or done.stdout).strip()}"
-    return f"已把 {len(missing)} 条插件请求头写进 providers.{provider()}（下一轮生效）"
+    return (
+        f"{path} 的 [providers.{provider()}] 缺 {', '.join(missing)}"
+        "（miyu 没有 providers 级 headers 配置项，只能写档案；改完重启核心）"
+    )
 
 
 def lane_ports():
