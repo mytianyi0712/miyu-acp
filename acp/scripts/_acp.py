@@ -11,6 +11,12 @@ value Miya's provider headers put in `x-bili-plugin-conversation`
 on one conversation. `acp.conversation` overrides it; `BILI_CONVERSATION_ID`
 still works for scripts run by hand.
 
+Owner and local sessions get `MIYU_SESSION_LOG`, whose directory name IS the
+id. Confined venue sessions (groups, strangers' chats) do not: there the id is
+recovered from the data root's `root/sessions/` (RD-1 lets them read it), as
+the session under the caller's venue whose newest `message.assistant` event
+calls this very tool.
+
 The address is `acp.server`; `BILI_PROXY` overrides it, and an empty one falls
 back to the billion-context lane ports and 8787.
 
@@ -29,6 +35,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -88,13 +95,186 @@ def conversation():
     chosen = str(settings().get("conversation") or "").strip()
     if chosen:
         return chosen
+    return digest(session_id())
+
+
+# How far apart two candidates' last writes must be before the newer one is
+# taken as this session.
+QUIET_SECONDS = 0.5
+
+# How recently a tool-call match must have been written to count as this turn's.
+FRESH_SECONDS = 120
+
+
+def session_id():
+    """This session's full id (the dashed 36-digit form), or stop with why not.
+
+    `MIYU_SESSION_LOG` names the log directory, so its basename is exact.
+    Confined venue sessions do not get it, and script tools cannot reach the
+    `miyu call` channel, so the id is read from the data root instead. The
+    session running this tool is the one whose newest `message.assistant` event
+    calls this very tool (that event is written just before the call runs) and
+    whose `session.created` event names the caller's venue. When no such
+    session exists, the newest write among the venue's sessions stands in.
+    Ties are refused, not guessed.
+    """
     log = os.environ.get("MIYU_SESSION_LOG", "").strip()
-    if not log:
-        fail(
-            "this call has no session of its own, so it cannot say which ACP conversation it belongs to; "
-            "set acp.conversation in Settings → Packages → ACP"
-        )
-    return digest(Path(log).resolve().name)
+    if log:
+        return Path(log).resolve().name
+
+    venue = os.environ.get("MIYU_CALLER_VENUE", "").strip()
+    if not venue:
+        fail(no_session("this call has no session log and no caller venue to look the session up by"))
+    dirs = session_dirs()
+    if not dirs:
+        fail(no_session("the data root has no root/sessions/ to look in"))
+
+    venues = {d: created_body(d).get("venue") for d in dirs}
+    mine = [d for d in dirs if venues[d] == venue]
+    if not mine:
+        fail(no_session(f"no session directory was created by venue {venue}"))
+
+    tool = tool_name()
+    if tool:
+        fresh = time.time() - FRESH_SECONDS
+        called = []
+        for directory in mine:
+            last = last_assistant(directory)
+            if last and tool in last[1] and directory_mtime(directory) >= fresh:
+                called.append(directory)
+        if called:
+            called.sort(key=directory_mtime, reverse=True)
+            if len(called) == 1 or directory_mtime(called[0]) - directory_mtime(called[1]) >= QUIET_SECONDS:
+                return called[0].name
+            fail(no_session(f"{len(called)} sessions of venue {venue} are running {tool} at the same time"))
+
+    newest = sorted(mine, key=directory_mtime, reverse=True)
+    if len(newest) == 1 or directory_mtime(newest[0]) - directory_mtime(newest[1]) >= QUIET_SECONDS:
+        return newest[0].name
+    fail(no_session(f"the two newest sessions of venue {venue} were written to at about the same time"))
+
+
+def tool_name():
+    """The name this tool is called by (`compress` for scripts/compress.py)."""
+    told = os.environ.get("MIYU_ACP_TOOL", "").strip()
+    if told:
+        return told
+    stem = Path(sys.argv[0]).stem
+    return stem if stem not in ("", "_acp", "driver", "python", "python3") else None
+
+
+def no_session(detail):
+    return (
+        f"this call cannot tell which ACP conversation it belongs to: {detail}; "
+        "run it from a session, or set acp.conversation in Settings → Packages → ACP"
+    )
+
+
+def data_root():
+    """The data root: the directory under which `root/sessions/` lives."""
+    for name in ("MIYU_STATE_DIR", "MIYU_CACHE_DIR", "MIYU_SESSION_LOG"):
+        told = os.environ.get(name, "").strip()
+        if not told:
+            continue
+        here = Path(os.path.expanduser(told)).resolve()
+        for parent in (here, *here.parents):
+            if (parent / "root" / "sessions").is_dir():
+                return parent
+    # A confined session's working directory is a workspace under the data root
+    # (the fork's is its parent's workspace, which is still under it).
+    here = Path.cwd()
+    for parent in (here, *here.parents):
+        if (parent / "root" / "sessions").is_dir():
+            return parent
+    return None
+
+
+def session_dirs():
+    root = data_root()
+    if not root:
+        return []
+    try:
+        return [p for p in sorted((root / "root" / "sessions").iterdir()) if p.is_dir()]
+    except OSError:
+        return []
+
+
+def created_body(directory):
+    """The `session.created` body (venue, confined, ...) of the session in `directory`."""
+    try:
+        segments = sorted(directory.glob("*.jsonl"))[:2]
+    except OSError:
+        return {}
+    for segment in segments:
+        try:
+            with segment.open(encoding="utf-8") as stream:
+                for line in stream:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    body = event.get("body") if isinstance(event, dict) else None
+                    if isinstance(body, dict) and ("venue" in body or "confined" in body):
+                        return body
+        except OSError:
+            continue
+    return {}
+
+
+def directory_mtime(directory):
+    newest = 0.0
+    try:
+        newest = directory.stat().st_mtime
+        for file in directory.glob("*.jsonl"):
+            newest = max(newest, file.stat().st_mtime)
+    except OSError:
+        pass
+    return newest
+
+
+TAIL_BYTES = 65536
+
+
+def last_assistant(directory):
+    """The newest `message.assistant` event: (its `at`, the tools it called).
+
+    Read from the tail of the newest log segment (the whole file only when the
+    event is further back than `TAIL_BYTES`). A line cut by the tail read fails
+    to parse and is skipped; the whole-file retry covers it.
+    """
+    try:
+        segments = sorted(directory.glob("*.jsonl"))
+    except OSError:
+        return None
+    if not segments:
+        return None
+    segment = segments[-1]
+    try:
+        whole = segment.read_bytes()
+    except OSError:
+        return None
+    start = max(0, len(whole) - TAIL_BYTES)
+    for chunk in (whole[start:], whole if start else b""):
+        for raw in reversed(chunk.splitlines()):
+            if not raw.strip():
+                continue
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("kind") != "message.assistant":
+                continue
+            body = event.get("body") or {}
+            names = [
+                block.get("name")
+                for block in body.get("blocks") or []
+                if isinstance(block, dict) and block.get("type") == "tool_call"
+            ]
+            return event.get("at"), names
+    return None
 
 
 def provider():
