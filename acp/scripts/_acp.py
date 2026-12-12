@@ -120,7 +120,7 @@ def session_id():
     """
     log = os.environ.get("MIYU_SESSION_LOG", "").strip()
     if log:
-        return Path(log).resolve().name
+        return seed_of(Path(log).resolve())
 
     venue = os.environ.get("MIYU_CALLER_VENUE", "").strip()
     if not venue:
@@ -145,13 +145,30 @@ def session_id():
         if called:
             called.sort(key=directory_mtime, reverse=True)
             if len(called) == 1 or directory_mtime(called[0]) - directory_mtime(called[1]) >= QUIET_SECONDS:
-                return called[0].name
+                return seed_of(called[0])
             fail(no_session(f"{len(called)} sessions of venue {venue} are running {tool} at the same time"))
 
     newest = sorted(mine, key=directory_mtime, reverse=True)
     if len(newest) == 1 or directory_mtime(newest[0]) - directory_mtime(newest[1]) >= QUIET_SECONDS:
-        return newest[0].name
+        return seed_of(newest[0])
     fail(no_session(f"the two newest sessions of venue {venue} were written to at about the same time"))
+
+
+def seed_of(directory):
+    """The id the request headers are filled with.
+
+    miyu fills `{session_digest}` from the session's seed, and a forked
+    session's seed is its source (`ForSession::seed_of`, `crates/miyu-session/
+    src/port.rs`): every platform fork sends the headers of the session it was
+    forked from, so that is the conversation its traffic lands in. Reading the
+    conversation from the fork's own id would look at a conversation the proxy
+    never wrote to.
+    """
+    forked = created_body(directory).get("forked")
+    source = forked.get("from") if isinstance(forked, dict) else None
+    if isinstance(source, str) and source:
+        return source
+    return directory.name
 
 
 def tool_name():

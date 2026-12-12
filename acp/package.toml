@@ -1,5 +1,5 @@
 [package]
-version = "0.2.3"
+version = "0.2.4"
 prefix = "acp"
 name = { en = "ACP", zh = "ACP 上下文压缩" }
 summary = { en = "Fold, restore and search this conversation through a billion-context (ACP) server, and say whether the provider's profile sends its plugin headers: compress, decompress, search_context, acp_status, acp_check", zh = "经 billion-context（ACP）服务器折叠、取回、搜索这段对话，并检查供应商档案里有没有插件请求头：compress、decompress、search_context、acp_status、acp_check" }

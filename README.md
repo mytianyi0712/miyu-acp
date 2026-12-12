@@ -74,7 +74,8 @@ headers = { "x-bili-plugin" = "miyu", "x-bili-plugin-conversation" = "{session_d
 
 1. 按 `session.created` 事件里的 `venue` 留下本场所（`MIYU_CALLER_VENUE`）的会话；
 2. 其中最新一条 `message.assistant` 事件里调用了本工具、且写入在 120 秒内的那个，就是正在跑的这一轮——这条事件在工具启动前刚写下；
-3. 找不到才退回“本场所最近写入的会话”。
+3. 找不到才退回“本场所最近写入的会话”；
+4. 认出来的会话如果带 `forked.from`（聊天平台的每条消息都是一个分叉会话），就用来源会话的编号：miyu 的请求头照分叉的来源算（`ForSession::seed_of`，`crates/miyu-session/src/port.rs`），分叉会话的流量全部记在来源会话的对话里。用分叉自己的编号会去一个代理从没写过的对话。
 
 群里的环境消息会不停写进场所的主会话，主会话的写入时间经常比正在执行的分支会话还新，所以只看时间会选错；工具调用名这个信号则只出现在真正执行的那一轮里。
 
