@@ -81,6 +81,25 @@ headers = { "x-bili-plugin" = "miyu", "x-bili-plugin-conversation" = "{session_d
 
 - 已知限制：同一场所两个会话同时调用同一个工具时（极少见）会报错退出，不压到错的会话上，重试即可；手工用 `python3` 直接跑脚本时拿不到工具名，退回“最近写入”。
 
+### 群与分叉会话
+
+一个群对应一个主会话：主会话的 `session.created` 里 `venue` 就是群（如 `qq:3789005915:group:636957577`），`parent` 为空。群里每来一条消息，核心从主会话分叉一个会话（`parent` 指向主会话，`forked.from` 同样指向主会话），分叉带自己的日志和工作区，但请求头照来源会话算（`ForSession::seed_of`）。所以：
+
+```
+群 636957577
+└─ 主会话 01a259bc…（venue=qq:…:group:636957577）
+   └─ 每条消息一个分叉会话（forked.from=01a259bc）
+        └─ 请求头 session_digest = digest(01a259bc)
+```
+
+- 一个群 = 一个主会话 = 一个 ACP 对话，群里所有消息共享同一份压缩上下文，历史跨消息累积。
+- 不同群、同群不同人的私聊，venue 不同，各自独立。
+- 想让每条消息独立压缩，得改核心的 `seed_of`；一般不是想要的，上下文会割裂、每次重新压。
+
+## 变更记录
+
+见 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 需要什么
 
 - 一个在跑的 billion-context 代理（`bili start`，或任何装了它的 agent 起的 lane）。
