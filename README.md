@@ -13,22 +13,26 @@ miyu pkg install ./acp      # 本地文件夹
 miyu pkg install acp
 ```
 
-装好后在「设置 → 软件包 → ACP」里改三项：
+装好后在「设置 → 软件包 → ACP」里调整设置：
 
 | 设置 | 默认 | 说明 |
 |---|---|---|
 | `acp.server` | `http://127.0.0.1:8787` | billion-context 代理的地址。`bili start` 起一个，或填别的 agent 已经在跑的。 |
-| `acp.provider` | `magpie` | 要在请求头里请服务器开插件模式的供应商。 |
+| `acp.provider` | `magpie` | 兼容保留。插件现在会适配全部供应商，不再只改这一家。 |
+| `acp.codexcli` | `false` | 配合 miyu-codexcli 0.1.16 或更新版，开启后运行 `acp_check` 同步路由。 |
 | `acp.conversation` | 空 | 留空即用本会话编号的摘要，与请求头 `x-bili-plugin-conversation` 一致。 |
 
-供应商要把 `base_url` 指向 `http://<代理>/bili/<上游>`，插件模式才有用武之地：
+插件会把所有 HTTP 供应商的 `base_url` 自动包成 `http://<代理>/bili/<上游>`：
+回环网关（例如 Magpie 的 `127.0.0.1:3425`）只加请求头、不改地址，避免二次代理；
+CodexCLI 默认直连。启用后驱动自己带头，插件管理它的 ACP `base_url`。用户手动加的供应商也走同一套。
 
-```toml
-[providers.magpie]
-base_url = "http://127.0.0.1:8787/bili/http://127.0.0.1:3425/v1"
-driver = "openai-chat"
-key = { secret = "magpie" }
-```
+## CodexCLI 联动
+
+启用前确认 `driver.call` 提供会话摘要、窗口及供应商地址，Codex CLI 支持 `thread/inject_items`。自定义 Codex 模型目录时，先把 `miyu-codexcli.acp_catalog` 设置为原 `model_catalog_json` 的绝对路径。驱动只为 ACP 子进程生成原生工具目录副本。
+
+启用 `acp.codexcli` 后执行 `acp_check`，检查路由更新结果。也可以显式设置 `providers.codexcli.base_url` 为 `${acp.server}/bili/https://chatgpt.com/backend-api/codex`。路由从下一次请求开始生效。不要设置固定的 `acp.conversation`。新建会话后，用 `acp_status` 检查工具结果是否分条。压缩后检查块数，并确认重启后摘要仍然可见。旧版已经打包成一段文本的历史或 `exec` 工具块无法保证迁移。
+
+关闭时将 `acp.codexcli` 设为 `false` 后运行 `acp_check`，或自行撤销上述 `base_url`。无法读取开关或发现自定义地址时会保留现有配置。识别出当前 CodexCLI 会话直连、会话编号不符或地址不一致时，压缩和解压会停止，状态查询会提醒可能是旧账本。
 
 ## 工具
 
@@ -38,7 +42,7 @@ key = { secret = "magpie" }
 | `decompress` | 把压掉的块取回来，默认只回到上一档摘要。 |
 | `search_context` | 在已经压掉的内容里按词找块。 |
 | `acp_status` | 看块清单、还能压的范围、还没压的部分。 |
-| `acp_check` | 自检：服务器、会话、请求头三项。 |
+| `acp_check` | 自检：服务器、会话、供应商路由三项。 |
 
 ## 请求头
 
@@ -103,8 +107,14 @@ headers = { "x-bili-plugin" = "miyu", "x-bili-plugin-conversation" = "{session_d
 ## 需要什么
 
 - 一个在跑的 billion-context 代理（`bili start`，或任何装了它的 agent 起的 lane）。
-- 核心认得 `providers.<编号>.headers`（自带 provider-headers 补丁的构建），或者供应商档案里能写 `headers`（`models/profiles.toml`）。
+- 核心认得 `providers.<编号>.headers`（自带 provider-headers 补丁的构建），或者供应商档案里能写 `headers`（`models/profiles.toml`）。插件会遍历系统配置里的全部供应商；CodexCLI 的 `base_url` 由插件指到 `/bili/https://chatgpt.com/backend-api/codex`，请求头交给驱动。
 
 ## 许可
 
 MIT。
+
+## 0.2.8 的核心兼容处理
+
+工具通过当前数据根的核心 socket 识别实际运行的二进制，再检查 PH-3 能力。支持时补入 model、context-window 和 max-output 三条请求头。标准核心或无法检测时只保留 plugin 与 conversation 两条头，并清除旧包写入的三个已知模板。自定义头及同名常量值会保留。
+
+Magpie 适配器 0.3.9 也会在正常同步中清理这些不兼容模板，已被标记为外部修改的供应商仍能恢复，无需断开并重新连接 Miyu。基础头不提供逐请求窗口数据，标准核心下的 HTTP 路由仍有窗口元数据限制。CodexCLI 的窗口头由驱动直接提供。
