@@ -1,5 +1,5 @@
 [package]
-version = "0.2.4"
+version = "0.2.8"
 prefix = "acp"
 name = { en = "ACP", zh = "ACP 上下文压缩" }
 summary = { en = "Fold, restore and search this conversation through a billion-context (ACP) server, and say whether the provider's profile sends its plugin headers: compress, decompress, search_context, acp_status, acp_check", zh = "经 billion-context（ACP）服务器折叠、取回、搜索这段对话，并检查供应商档案里有没有插件请求头：compress、decompress、search_context、acp_status、acp_check" }
@@ -19,8 +19,15 @@ type = "text"
 default = "magpie"
 max = 32
 applies = "now"
-name = { en = "Provider", zh = "供应商" }
-description = { en = "The provider whose model requests should carry `x-bili-plugin: miyu` and `x-bili-plugin-conversation: {session_digest}` to the ACP server: each tool call writes `providers.<id>.headers` when the core knows that key, and otherwise checks `models/profiles.toml` in the resources directory and reports what is missing.", zh = "模型请求里要带 `x-bili-plugin: miyu` 与 `x-bili-plugin-conversation: {session_digest}` 的供应商：核心认得 `providers.<编号>.headers` 就直接写配置，不认得就看资源目录里 `models/profiles.toml` 的 `[providers.<编号>]`，缺什么报什么。" }
+name = { en = "Preferred provider (compatibility)", zh = "首选供应商（兼容）" }
+description = { en = "Kept for compatibility. The plugin now adapts every provider in the system config: HTTP providers get their base_url wrapped under the ACP proxy and the plugin headers, loopback gateways only get headers, and CodexCLI only gets a base_url because its driver writes the headers.", zh = "兼容保留。插件现在会适配系统配置里的全部供应商：HTTP 供应商的 base_url 包到 ACP 代理下并补插件头，回环网关只补头，CodexCLI 只写 base_url（请求头由驱动写）。" }
+
+[settings.codexcli]
+type = "bool"
+default = false
+applies = "now"
+name = { en = "Route CodexCLI through ACP", zh = "CodexCLI 走 ACP" }
+description = { en = "Requires miyu-codexcli 0.1.16+ and Codex thread/inject_items. Run acp_check after switching, before starting the next model request.", zh = "需要 miyu-codexcli 0.1.16 以上与支持 thread/inject_items 的 Codex。切换后运行 acp_check 同步路由，从下一次模型请求起生效。" }
 
 [settings.conversation]
 type = "text"

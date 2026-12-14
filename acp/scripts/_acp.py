@@ -20,13 +20,12 @@ calls this very tool.
 The address is `acp.server`; `BILI_PROXY` overrides it, and an empty one falls
 back to the billion-context lane ports and 8787.
 
-Every call also makes sure the provider named by `acp.provider` (default
-`magpie`) gives its model requests the two plugin headers. It writes
-`providers.<id>.headers` (a list of `name: value`) when the core knows that key
-— only a core built with the provider-headers patch does; upstream 2026.12.0
-does not. Without that key it reads the provider profile in
-`models/profiles.toml` of the resources directory (`MIYU_RESOURCES`, else
-`/usr/lib/miyu/resources`) and only reports what is missing.
+Every call adapts every provider, not just `acp.provider`: HTTP providers get
+their `base_url` wrapped as `${origin}/bili/${upstream}` (loopback gateways
+only get headers, because they are assumed to forward to ACP already) and the
+plugin header templates. The CodexCLI provider only gets a `base_url`; its
+driver writes the headers from the `session`/`context_window` the core hands
+it. `acp.provider` is kept for compatibility and no longer limits adaptation.
 """
 
 import hashlib
@@ -36,10 +35,13 @@ import shutil
 import subprocess
 import sys
 import time
+import socket
+import struct
 import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HOME = Path(os.path.expanduser("~"))
 PORT_ZONE = HOME / ".local" / "state" / "billion-context" / "port-zone.json"
@@ -47,13 +49,26 @@ DEFAULT_PORTS = [8787]
 FIXED_MS = 1_767_225_600_000
 U64 = 0xFFFF_FFFF_FFFF_FFFF
 MASK48 = 0xFFFF_FFFF_FFFF
+CODEX_UPSTREAM = "https://chatgpt.com/backend-api/codex"
+HTTP_DRIVERS = {"", "openai-chat", "openai-responses"}
 
 # What a request has to say for the server to treat this host as plugin mode:
-# the plugin flag, and the conversation its later tool calls are filed under.
+# the plugin flag, the conversation its later tool calls are filed under, and the
+# window it was built against. The three sizing headers are not decoration: the
+# proxy sizes every conversation against them, and a lenient guess (a vendor
+# catalogue saying 1M for a model the host caps at 272k) lets a request grow far
+# past what the model can take before any compression is due. The core fills
+# `{model}`, `{context_window}` and `{max_output}` on PH-3 capable builds.
+# Standard or unidentified cores receive the two basic headers.
 PROFILE_HEADERS = {
     "x-bili-plugin": "miyu",
     "x-bili-plugin-conversation": "{session_digest}",
+    "x-bili-plugin-model": "{model}",
+    "x-bili-plugin-context-window": "{context_window}",
+    "x-bili-plugin-max-output": "{max_output}",
 }
+
+REQUEST_HEADERS = {"x-bili-plugin-model", "x-bili-plugin-context-window", "x-bili-plugin-max-output"}
 
 
 def settings():
@@ -154,6 +169,9 @@ def session_id():
     fail(no_session(f"the two newest sessions of venue {venue} were written to at about the same time"))
 
 
+SEED_DIR = {"path": None}
+
+
 def seed_of(directory):
     """The id the request headers are filled with.
 
@@ -164,6 +182,7 @@ def seed_of(directory):
     conversation from the fork's own id would look at a conversation the proxy
     never wrote to.
     """
+    SEED_DIR["path"] = directory
     forked = created_body(directory).get("forked")
     source = forked.get("from") if isinstance(forked, dict) else None
     if isinstance(source, str) and source:
@@ -253,6 +272,7 @@ def directory_mtime(directory):
 
 
 TAIL_BYTES = 65536
+REPORT_TTL = 300
 
 
 def last_assistant(directory):
@@ -329,6 +349,23 @@ def miyu_bin():
     return None
 
 
+def config_root():
+    # Script sandboxes may omit MIYU_HOME. Only trust directories supplied
+    # by the host, never a workspace that happens to contain root/sessions.
+    for name in ("MIYU_STATE_DIR", "MIYU_CACHE_DIR", "MIYU_SESSION_LOG"):
+        path = os.environ.get(name)
+        if path:
+            for parent in Path(path).resolve().parents:
+                if (parent / "root/sessions").is_dir() and (parent / "etc/config.toml").is_file():
+                    return parent
+    return None
+
+
+def config_env():
+    root = config_root()
+    return dict(os.environ, MIYU_HOME=str(root)) if root else None
+
+
 def config_headers():
     """`providers.<id>.headers` as the core reads it: the list, or None when the core has no such key."""
     binary = miyu_bin()
@@ -338,7 +375,7 @@ def config_headers():
     try:
         done = subprocess.run(
             [binary, "config", "get", key, "--format", "json"],
-            capture_output=True, text=True, timeout=20,
+            capture_output=True, text=True, timeout=20, env=config_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -353,42 +390,247 @@ def config_headers():
     return [str(item) for item in value] if isinstance(value, list) else None
 
 
-def ensure_headers():
-    """Make sure the provider's model requests carry both plugin headers.
-
-    The key to write is `providers.<id>.headers`, a list of `name: value`; only a
-    core built with the provider-headers patch knows it (upstream 2026.12.0 does
-    not). When that key is unknown, a provider profile in `models/profiles.toml`
-    can carry the same headers, so the profile is the fallback it reads.
-    Returns None when both headers are in place, a note otherwise. Never stops a call.
-    """
-    current = config_headers()
-    if current is not None:
-        written = [item.split(":", 1)[0].strip().lower() for item in current]
-        missing = [(name, value) for name, value in PROFILE_HEADERS.items() if name.lower() not in written]
-        if not missing:
-            return None
-        binary = miyu_bin()
-        merged = current + [f"{name}: {value}" for name, value in missing]
+def config_path():
+    """Locate the active core's system config, including non-default data roots."""
+    root = config_root()
+    if root:
+        return root / "etc/config.toml"
+    binary = miyu_bin()
+    if binary:
         try:
             done = subprocess.run(
-                [binary, "config", "set", f"providers.{provider()}.headers", json.dumps(merged, ensure_ascii=False)],
-                capture_output=True, text=True, timeout=20,
+                [binary, "config", "path"], capture_output=True, text=True, timeout=20, env=config_env(),
             )
-        except (OSError, subprocess.SubprocessError) as error:
-            return f"请求头没写进去：{error}"
-        if done.returncode != 0:
-            return f"请求头没写进去：{(done.stderr or done.stdout).strip()}"
-        return f"已把 {len(missing)} 条插件头写进 providers.{provider()}（下一轮生效）"
+            if done.returncode == 0 and done.stdout.strip():
+                return Path(done.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    home = os.environ.get("MIYU_HOME", "").strip()
+    return Path(home) / "etc" / "config.toml" if home else HOME / ".miyu" / "etc" / "config.toml"
 
-    headers, path = profile_headers()
-    if headers and all(headers.get(name) for name in PROFILE_HEADERS):
+
+def providers_table():
+    """User/provider entries from the system config, plus the known package provider."""
+    path = config_path()
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, path
+    providers = data.get("providers") or {}
+    if not isinstance(providers, dict):
+        return {}, path
+    if config_value("miyu-codexcli.window_cap") is not None:
+        providers.setdefault(
+            "codexcli",
+            {"driver": "miyu-codexcli/codex", "base_url": "none"},
+        )
+    return providers, path
+
+
+def write_config(key, value):
+    """Write one config row; returns None or the reason it failed."""
+    binary = miyu_bin()
+    if not binary:
+        return "miyu not found"
+    try:
+        done = subprocess.run(
+            [binary, "config", "set", key, value],
+            capture_output=True, text=True, timeout=20, env=config_env(),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return str(error)
+    if done.returncode != 0:
+        return (done.stderr or done.stdout).strip()
+    return None
+
+
+def unset_config(key):
+    """Remove one system-config row; returns None or the reason it failed."""
+    binary = miyu_bin()
+    if not binary:
+        return "miyu not found"
+    try:
+        done = subprocess.run(
+            [binary, "config", "unset", key],
+            capture_output=True, text=True, timeout=20, env=config_env(),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return str(error)
+    if done.returncode != 0:
+        return (done.stderr or done.stdout).strip()
+    return None
+
+
+def core_binary():
+    """Read the executable of the core serving this data root, including old inodes."""
+    try:
+        root = config_path().parent.parent
+        address = (root / "run/socket").read_text().strip()
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(2)
+            peer.connect(address)
+            pid, _, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        return Path(f"/proc/{pid}/exe")
+    except (OSError, ValueError, AttributeError):
         return None
-    return (
-        f"providers.{provider()}.headers 这个键核心不认（只有带 provider-headers 补丁的核心才有），"
-        f"{path} 的 [providers.{provider()}] 也没写全 x-bili-plugin 与 x-bili-plugin-conversation，"
-        "模型请求会是匿名的"
-    )
+
+
+def request_headers_supported():
+    """Unknown or unreadable cores get only the standard plugin headers."""
+    binary = core_binary()
+    try:
+        data = binary.read_bytes() if binary else b""
+        return all(marker in data for marker in (b"{context_window}", b"{max_output}"))
+    except OSError:
+        return False
+
+
+def headers_for(existing, supported=None):
+    """Keep custom headers and remove unsupported ACP request templates."""
+    if supported is None:
+        supported = request_headers_supported()
+    merged = {}
+    for item in existing or []:
+        if not isinstance(item, str) or ":" not in item:
+            continue
+        name, value = item.split(":", 1)
+        name, value = name.strip(), value.strip()
+        if name:
+            if not supported and name.lower() in REQUEST_HEADERS and value == PROFILE_HEADERS[name.lower()]:
+                continue
+            merged[name.lower()] = f"{name}: {value}"
+    for name, value in PROFILE_HEADERS.items():
+        if supported or name not in REQUEST_HEADERS:
+            merged.setdefault(name.lower(), f"{name}: {value}")
+    return list(merged.values())
+
+
+def codex_enabled():
+    """Unknown must never be treated as a request to remove a working route."""
+    value = settings().get("codexcli")
+    if value is None:
+        value = config_value("acp.codexcli")
+    return value if isinstance(value, bool) else None
+
+
+def codex_problem():
+    """Check the route *before* adaptation. A config write only affects future requests."""
+    log = os.environ.get("MIYU_SESSION_LOG", "").strip()
+    directory = Path(log).resolve() if log else SEED_DIR["path"]
+    if directory is None and os.environ.get("MIYU_CALLER_VENUE"):
+        session_id()
+        directory = SEED_DIR["path"]
+    if directory is None:
+        return None
+    called = last_model_call(directory)
+    if not called or called[0] != "codexcli":
+        return None
+    if codex_enabled() is not True:
+        return "CodexCLI 的 ACP 路由已关闭或无法确认。旧账本不代表本轮已接入。"
+    if conversation() != digest(seed_of(directory)):
+        return "CodexCLI 的请求使用会话摘要，工具会话编号不匹配。请清空固定的 acp.conversation。"
+    providers, _ = providers_table()
+    base = (providers.get("codexcli") or {}).get("base_url")
+    if base != f"{origin()}/bili/{CODEX_UPSTREAM}":
+        return "CodexCLI 本轮路由与 ACP 地址不一致。运行 acp_check，下一次模型请求后再检查 acp_status。"
+    return None
+
+
+def adapt_providers():
+    """Point every usable provider at the ACP proxy and add the plugin headers.
+
+    HTTP providers get `base_url` wrapped as `${origin}/bili/${upstream}` (unless
+    they are a loopback gateway, which is assumed to forward to ACP already) and
+    the same headers the core fills from the route. The CodexCLI provider only
+    gets a `base_url`: its driver writes the headers itself from `session` and
+    `context_window`. Returns `(changes, notes)`; never raises.
+    """
+    providers, path = providers_table()
+    try:
+        base_origin = origin()
+    except SystemExit:
+        return [], ["ACP server is unreachable; no provider was changed"]
+    changed, notes = [], []
+    # A standard core rejects PH-3 templates for the entire provider.
+    codex_acp = codex_enabled()
+    supported = request_headers_supported()
+    for provider_id, provider in sorted(providers.items()):
+        if not isinstance(provider, dict):
+            continue
+        driver = str(provider.get("driver") or "")
+        base = provider.get("base_url")
+        if isinstance(base, str):
+            base = base.strip()
+
+        if provider_id == "codexcli" or driver.endswith("/codex") or "codexcli/" in driver:
+            if codex_acp is None:
+                notes.append(f"{provider_id}: acp.codexcli unknown, preserving base_url")
+                continue
+            if base and base not in ("none", CODEX_UPSTREAM) and not base.endswith(f"/bili/{CODEX_UPSTREAM}"):
+                notes.append(f"{provider_id}: preserving custom base_url")
+                continue
+            if not codex_acp:
+                if base and base != "none":
+                    error = unset_config(f"providers.{provider_id}.base_url")
+                    if error:
+                        notes.append(f"{provider_id}: base_url not unset: {error}")
+                    else:
+                        changed.append(f"{provider_id}: base_url unset (ACP for CodexCLI is off)")
+                continue
+            desired = f"{base_origin}/bili/{CODEX_UPSTREAM}"
+            if base != desired:
+                error = write_config(f"providers.{provider_id}.base_url", desired)
+                if error:
+                    notes.append(f"{provider_id}: base_url not written: {error}")
+                else:
+                    changed.append(f"{provider_id}: base_url -> {desired}")
+            continue
+
+        if not base or base == "none":
+            notes.append(f"{provider_id}: no base_url, skipped")
+            continue
+        if driver not in HTTP_DRIVERS:
+            notes.append(f"{provider_id}: driver {driver} is not HTTP, skipped")
+            continue
+
+        desired = base
+        host = (urlsplit(base).hostname or "").lower()
+        if not base.startswith(f"{base_origin}/bili/") and host not in ("127.0.0.1", "localhost", "::1"):
+            desired = f"{base_origin}/bili/{base}"
+        if desired != base:
+            error = write_config(f"providers.{provider_id}.base_url", desired)
+            if error:
+                notes.append(f"{provider_id}: base_url not written: {error}")
+                continue
+            changed.append(f"{provider_id}: base_url -> {desired}")
+
+        headers = headers_for(provider.get("headers"), supported)
+        if headers != provider.get("headers"):
+            error = write_config(
+                f"providers.{provider_id}.headers",
+                json.dumps(headers, ensure_ascii=False),
+            )
+            if error:
+                notes.append(f"{provider_id}: headers not written: {error}")
+            else:
+                changed.append(f"{provider_id}: headers")
+    return changed, notes
+
+
+def ensure_headers():
+    """Adapt every provider; kept as the name the tools call.
+
+    Returns a short summary for `acp_check`, or None when everything was
+    already in place. Never stops a call.
+    """
+    changed, notes = adapt_providers()
+    if changed:
+        return "已更新：" + "；".join(changed + notes)
+    if notes:
+        return "；".join(notes)
+    return None
+
+
 def lane_ports():
     ports = []
     try:
@@ -468,13 +710,130 @@ def call(tool, args, timeout=60):
         fail(f"the ACP server did not answer: {error.reason}")
 
 
+CONFIG_CACHE = {}
+
+
+def config_value(key):
+    """One `miyu config get` value, or None when the core has no such key."""
+    if key in CONFIG_CACHE:
+        return CONFIG_CACHE[key]
+    binary = miyu_bin()
+    value = None
+    if binary:
+        try:
+            done = subprocess.run(
+                [binary, "config", "get", key, "--format", "json"],
+                capture_output=True, text=True, timeout=20, env=config_env(),
+            )
+            if done.returncode == 0:
+                found = json.loads(done.stdout or "{}")
+                entry = found.get(key) if isinstance(found, dict) else None
+                value = entry.get("value") if isinstance(entry, dict) and "value" in entry else entry
+        except (OSError, subprocess.SubprocessError, ValueError):
+            value = None
+    CONFIG_CACHE[key] = value
+    return value
+
+
+def last_model_call(directory):
+    """The newest `model.called` event: (endpoint, model), or None."""
+    try:
+        segments = sorted(directory.glob("*.jsonl"))
+    except OSError:
+        return None
+    if not segments:
+        return None
+    try:
+        whole = segments[-1].read_bytes()
+    except OSError:
+        return None
+    start = max(0, len(whole) - TAIL_BYTES)
+    for chunk in (whole[start:], whole if start else b""):
+        for raw in reversed(chunk.splitlines()):
+            if b'"model.called"' not in raw:
+                continue
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            body = event.get("body") if isinstance(event, dict) else None
+            if not isinstance(body, dict):
+                continue
+            endpoint, model = body.get("endpoint"), body.get("model")
+            if isinstance(endpoint, str) and endpoint and isinstance(model, str) and model:
+                return endpoint, model
+    return None
+
+
+def model_window(endpoint, model):
+    """Configured HTTP model window, if known."""
+    declared = config_value(f"providers.{endpoint}.models.{model}.window")
+    return declared if isinstance(declared, int) and declared > 0 else None
+
+
+def report_runtime():
+    """Supplement HTTP provider metadata. Codex stamps its actual per-call window."""
+    try:
+        directory = SEED_DIR["path"]
+        if directory is None:
+            conversation()
+            directory = SEED_DIR["path"]
+        if directory is None:
+            return None
+        called = last_model_call(directory)
+        if not called:
+            return None
+        endpoint, model = called
+        if endpoint == "codexcli":
+            return None
+        window = model_window(endpoint, model)
+        if not window:
+            return None
+        digest, raw = conversation(), directory.name
+        stamp = {"at": time.time(), "window": window}
+        for name in dict.fromkeys([digest, raw]):
+            key = f"runtime:{name}:{model}"
+            seen = CONFIG_CACHE.get(key)
+            if isinstance(seen, dict) and seen.get("window") == window and stamp["at"] - seen.get("at", 0) < REPORT_TTL:
+                continue
+            body = json.dumps({
+                "agent": "miyu",
+                "conversationId": name,
+                "model": model,
+                "contextWindow": window,
+            }).encode("utf-8")
+            request = urllib.request.Request(
+                f"{origin()}/__bili/plugin/runtime-info",
+                data=body,
+                headers={"content-type": "application/json"},
+                method="POST",
+            )
+            try:
+                with opener().open(request, timeout=10) as response:
+                    response.read()
+                CONFIG_CACHE[key] = stamp
+            except (urllib.error.URLError, OSError):
+                return None
+        return {"model": model, "window": window}
+    except SystemExit:
+        return None
+
+
 def forward(tool, args, timeout=60):
     """Hand one call to the server and print what it says."""
+    problem = codex_problem()
+    if problem:
+        if tool in ("compress", "decompress"):
+            fail(problem + " 本次未改动账本。")
+        print(problem + " 以下仅为代理保存的历史。")
     ensure_headers()
+    report_runtime()
     answer = call(tool, args, timeout)
     if not answer.get("ok"):
         fail(f"bili: {answer.get('error') or 'the call failed'}")
     text = answer.get("result") or ""
+    if tool == "compress" and (answer.get("blocksCreated") == 0 or answer.get("outcome") in ("failed", "rejected", "noop")):
+        fail("ACP 未创建压缩块。" + text)
     if answer.get("outcome") == "partial":
         text += "\n(the server reported this result as partial)"
     print(text.rstrip() or "(no text)")

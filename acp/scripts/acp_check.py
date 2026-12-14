@@ -32,8 +32,13 @@ healthy = acp.probe(origin)
 lines.append(f"服务器：{origin}（{source}）")
 lines.append(f"  响应：{'正常' if healthy else '没有响应 /__bili/status'}")
 
+problem = acp.codex_problem()
+if problem:
+    lines.append(problem)
+enabled = acp.codex_enabled()
+lines.append("CodexCLI 路由设置：" + {True: "走 ACP", False: "直连", None: "未知，保留原地址"}[enabled])
 note = acp.ensure_headers()
-lines.append(f"请求头（providers.{acp.provider()}）：{note or '已有插件请求头'}")
+lines.append(f"供应商路由：{note or '无需更新配置'}")
 
 told = os.environ.get("BILI_CONVERSATION_ID", "").strip()
 if told:
